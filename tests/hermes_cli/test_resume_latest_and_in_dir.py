@@ -90,6 +90,43 @@ def test_top_level_in_value_not_mistaken_for_subcommand(monkeypatch):
     assert mod._first_positional_argv() is None
 
 
+def test_fast_oneshot_dispatch_forwards_in_dir(main_mod, monkeypatch, tmp_path):
+    import sys
+
+    import hermes_cli.config as config_mod
+
+    class Dispatched(Exception):
+        pass
+
+    selected = tmp_path / "selected-checkout"
+    selected.mkdir()
+    seen = {}
+
+    def fake_dispatch(prompt, **kwargs):
+        seen["prompt"] = prompt
+        seen.update(kwargs)
+        raise Dispatched
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["hermes", "-z", "report cwd", "--in", str(selected)],
+    )
+    monkeypatch.setattr(config_mod, "get_container_exec_info", lambda: None)
+    monkeypatch.setattr(main_mod, "_wants_tui_early", lambda argv: False)
+    monkeypatch.setattr(main_mod, "_prepare_agent_startup", lambda args: None)
+    monkeypatch.setattr(
+        main_mod, "_confirm_startup_expensive_model_override", lambda args: None
+    )
+    monkeypatch.setattr(main_mod, "_run_and_exit_oneshot", fake_dispatch)
+
+    with pytest.raises(Dispatched):
+        main_mod._try_fast_chat_launch()
+
+    assert seen["prompt"] == "report cwd"
+    assert seen["in_dir"] == str(selected)
+
+
 # ---------------------------------------------------------------------------
 # --resume latest resolution
 # ---------------------------------------------------------------------------
@@ -229,3 +266,113 @@ def test_in_dir_expands_user_home(main_mod, launched, monkeypatch, tmp_path):
         assert os.getcwd() == str((home / "proj").resolve())
     finally:
         os.chdir(start)
+
+
+def test_oneshot_in_dir_pins_repository_and_tool_orientation(
+    main_mod, monkeypatch, tmp_path
+):
+    import os
+
+    import hermes_cli.oneshot as oneshot_mod
+    from agent.runtime_cwd import resolve_agent_cwd
+    from tools.file_tools import _resolve_path
+
+    selected = tmp_path / "selected-checkout"
+    alternate = tmp_path / "obsolete-checkout"
+    selected.mkdir()
+    alternate.mkdir()
+    (selected / "checkout-sentinel.txt").write_text("selected", encoding="utf-8")
+    (alternate / "checkout-sentinel.txt").write_text("obsolete", encoding="utf-8")
+
+    seen = {}
+
+    def fake_run_oneshot(prompt, **kwargs):
+        # Exercise the exact late import that used to replace TERMINAL_CWD
+        # with the gateway's home fallback before prompt/tool setup.
+        import importlib
+
+        importlib.import_module("gateway.run")
+        sentinel = _resolve_path("checkout-sentinel.txt")
+        seen.update(
+            prompt=prompt,
+            process_cwd=os.getcwd(),
+            terminal_cwd=os.environ.get("TERMINAL_CWD"),
+            agent_cwd=str(resolve_agent_cwd()),
+            tool_path=str(sentinel),
+            sentinel=sentinel.read_text(encoding="utf-8"),
+        )
+        return 0
+
+    monkeypatch.setattr(oneshot_mod, "run_oneshot", fake_run_oneshot)
+    monkeypatch.setattr(main_mod, "_cleanup_oneshot_runtime", lambda: None)
+    monkeypatch.setattr(
+        main_mod, "_exit_after_oneshot", lambda rc: seen.setdefault("rc", rc)
+    )
+    monkeypatch.setenv("TERMINAL_CWD", ".")
+
+    start = os.getcwd()
+    try:
+        os.chdir(alternate)
+        main_mod._run_and_exit_oneshot(
+            "identify this checkout",
+            in_dir=str(selected),
+        )
+    finally:
+        os.chdir(start)
+
+    selected_abs = str(selected.resolve())
+    assert seen == {
+        "prompt": "identify this checkout",
+        "process_cwd": selected_abs,
+        "terminal_cwd": selected_abs,
+        "agent_cwd": selected_abs,
+        "tool_path": str((selected / "checkout-sentinel.txt").resolve()),
+        "sentinel": "selected",
+        "rc": 0,
+    }
+
+
+def test_ordinary_oneshot_keeps_launch_cwd_without_in_dir(
+    main_mod, monkeypatch, tmp_path
+):
+    import os
+
+    import hermes_cli.oneshot as oneshot_mod
+    from agent.runtime_cwd import resolve_agent_cwd
+    from tools.file_tools import _resolve_path
+
+    launch_dir = tmp_path / "launch-dir"
+    launch_dir.mkdir()
+    seen = {}
+
+    def fake_run_oneshot(prompt, **kwargs):
+        seen.update(
+            process_cwd=os.getcwd(),
+            terminal_cwd=os.environ.get("TERMINAL_CWD"),
+            agent_cwd=str(resolve_agent_cwd()),
+            tool_path=str(_resolve_path("relative.txt")),
+        )
+        return 0
+
+    monkeypatch.setattr(oneshot_mod, "run_oneshot", fake_run_oneshot)
+    monkeypatch.setattr(main_mod, "_cleanup_oneshot_runtime", lambda: None)
+    monkeypatch.setattr(
+        main_mod, "_exit_after_oneshot", lambda rc: seen.setdefault("rc", rc)
+    )
+    monkeypatch.delenv("TERMINAL_CWD", raising=False)
+
+    start = os.getcwd()
+    try:
+        os.chdir(launch_dir)
+        main_mod._run_and_exit_oneshot("ordinary one-shot")
+    finally:
+        os.chdir(start)
+
+    launch_abs = str(launch_dir.resolve())
+    assert seen == {
+        "process_cwd": launch_abs,
+        "terminal_cwd": None,
+        "agent_cwd": launch_abs,
+        "tool_path": str((launch_dir / "relative.txt").resolve()),
+        "rc": 0,
+    }
